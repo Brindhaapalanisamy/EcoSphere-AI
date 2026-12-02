@@ -92,6 +92,24 @@ export default function Predictions({ records = [] }) {
     ? prediction.forecast[0].predictedEmissions
     : null;
 
+  const evaluationAvailable =
+    prediction?.mae !== null &&
+    prediction?.mae !== undefined &&
+    prediction?.rmse !== null &&
+    prediction?.rmse !== undefined;
+
+  const metricStyle = {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
+    gap: "16px",
+    marginBottom: "20px"
+  };
+
+  const metricValue = value =>
+    value !== null && value !== undefined
+      ? Number(value).toFixed(3)
+      : "Not available";
+
   return (
     <div>
       <p className="eyebrow">AI ANALYTICS</p>
@@ -128,14 +146,7 @@ export default function Predictions({ records = [] }) {
 
       {!loading && prediction && (
         <>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-              gap: "16px",
-              marginBottom: "20px"
-            }}
-          >
+          <div style={metricStyle}>
             <div className="panel">
               <p>Historical Records</p>
               <h2>{prediction.historical.length}</h2>
@@ -143,23 +154,90 @@ export default function Predictions({ records = [] }) {
 
             <div className="panel">
               <p>Latest Emissions</p>
-              <h2>{Number(latestEmission).toFixed(3)}</h2>
+              <h2>{metricValue(latestEmission)}</h2>
               <small>kg CO₂e</small>
             </div>
 
             <div className="panel">
               <p>Next Month Forecast</p>
-              <h2>
-                {nextForecast !== null
-                  ? Number(nextForecast).toFixed(3)
-                  : "N/A"}
-              </h2>
+              <h2>{metricValue(nextForecast)}</h2>
               <small>kg CO₂e</small>
             </div>
 
             <div className="panel">
               <p>Anomalies Detected</p>
               <h2>{prediction.anomalies.length}</h2>
+            </div>
+          </div>
+
+          <div className="panel" style={{ marginBottom: "20px" }}>
+            <h3>Model Performance Evaluation</h3>
+
+            <p>
+              Forecasting algorithm: <strong>{prediction.model}</strong>
+            </p>
+
+            <div style={metricStyle}>
+              <div className="panel">
+                <p>Mean Absolute Error (MAE)</p>
+                <h2>
+                  {evaluationAvailable
+                    ? metricValue(prediction.mae)
+                    : "Insufficient Data"}
+                </h2>
+                {evaluationAvailable && <small>kg CO₂e</small>}
+              </div>
+
+              <div className="panel">
+                <p>Root Mean Square Error (RMSE)</p>
+                <h2>
+                  {evaluationAvailable
+                    ? metricValue(prediction.rmse)
+                    : "Insufficient Data"}
+                </h2>
+                {evaluationAvailable && <small>kg CO₂e</small>}
+              </div>
+
+              <div className="panel">
+                <p>Training Records</p>
+                <h2>{prediction.trainingRecords ?? 0}</h2>
+              </div>
+
+              <div className="panel">
+                <p>Testing Records</p>
+                <h2>{prediction.testingRecords ?? 0}</h2>
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: "14px",
+                borderRadius: "8px",
+                background: "var(--card-bg, #f3f4f6)"
+              }}
+            >
+              <strong>
+                {evaluationAvailable
+                  ? "Evaluation Results"
+                  : "Evaluation Information"}
+              </strong>
+
+              <p>
+                {prediction.evaluationMessage ||
+                  "Evaluation information is unavailable."}
+              </p>
+
+              {!evaluationAvailable && (
+                <p>
+                  Add at least 4 monthly records to enable chronological
+                  holdout evaluation and calculate MAE and RMSE.
+                </p>
+              )}
+
+              <small>
+                MAE measures average absolute prediction error.
+                RMSE gives greater weight to larger prediction errors.
+              </small>
             </div>
           </div>
 
@@ -218,9 +296,7 @@ export default function Predictions({ records = [] }) {
                     {prediction.forecast.map(item => (
                       <tr key={item.month}>
                         <td>{item.month}</td>
-                        <td>
-                          {Number(item.predictedEmissions).toFixed(3)}
-                        </td>
+                        <td>{metricValue(item.predictedEmissions)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -230,7 +306,12 @@ export default function Predictions({ records = [] }) {
           </div>
 
           <div className="panel">
-            <h3>Energy Anomaly Detection</h3>
+            <h3>Resource Anomaly Detection</h3>
+
+            <p>
+              Statistical threshold-based detection using the average
+              consumption of other records.
+            </p>
 
             {prediction.anomalies.length === 0 ? (
               <p>No unusual consumption patterns detected.</p>
@@ -250,8 +331,8 @@ export default function Predictions({ records = [] }) {
                   </strong>
                   <p>{item.message}</p>
                   <p>
-                    Actual: {Number(item.actualValue).toFixed(3)} |
-                    Expected: {Number(item.expectedValue).toFixed(3)}
+                    Actual: {metricValue(item.actualValue)} |
+                    Expected: {metricValue(item.expectedValue)}
                   </p>
                   <strong>Severity: {item.severity}</strong>
                 </div>

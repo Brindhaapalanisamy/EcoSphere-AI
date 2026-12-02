@@ -14,12 +14,14 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.YearMonth;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeParseException;
 import java.util.Locale;
+import java.util.function.Function;
 
 @Service
 public class PredictionService {
@@ -43,19 +45,23 @@ public class PredictionService {
             throw new IllegalArgumentException("Add resource records first.");
         }
 
-        OrganizationSettings settings =
-                settingsRepository.findAll()
-                        .stream()
-                        .findFirst()
-                        .orElseGet(() -> settingsRepository.save(
-                                new OrganizationSettings(
-                                        "My Organization",
-                                        "Other",
-                                        0.7,
-                                        2.3,
-                                        0.0003
-                                )
-                        ));
+        for (var record : records) {
+            if (record.month() == null || record.month().isBlank()) {
+                throw new IllegalArgumentException(
+                        "Every record must have a valid month."
+                );
+            }
+            parseMonth(record.month());
+        }
+
+        OrganizationSettings settings = settingsRepository.findAll()
+                .stream()
+                .findFirst()
+                .orElseGet(() -> settingsRepository.save(
+                        new OrganizationSettings(
+                                "My Organization", "Other", 0.7, 2.3, 0.0003
+                        )
+                ));
 
         BigDecimal electricityFactor =
                 BigDecimal.valueOf(settings.getElectricityFactor());
@@ -71,9 +77,9 @@ public class PredictionService {
         ));
 
         List<HistoricalEmission> historical = new ArrayList<>();
-        List<BigDecimal> emissionValues = new ArrayList<>();
+        List<BigDecimal> emissions = new ArrayList<>();
 
-        for (PredictionRequest.MonthlyResource record : records) {
+        for (var record : records) {
 
             if (record.electricity() == null
                     || record.water() == null
@@ -87,39 +93,43 @@ public class PredictionService {
                 );
             }
 
-            BigDecimal emissions =
-                    record.electricity().multiply(electricityFactor)
-                            .add(record.fuel().multiply(fuelFactor))
-                            .add(record.water().multiply(waterFactor));
+            BigDecimal total = record.electricity()
+                    .multiply(electricityFactor)
+                    .add(record.fuel().multiply(fuelFactor))
+                    .add(record.water().multiply(waterFactor))
+                    .setScale(3, RoundingMode.HALF_UP);
 
-            emissions = emissions.setScale(3, RoundingMode.HALF_UP);
-
-            emissionValues.add(emissions);
+            emissions.add(total);
 
             historical.add(new HistoricalEmission(
                     record.month(),
-                    emissions
+                    total
             ));
         }
 
+        Evaluation evaluation = evaluateModel(records, emissions);
+
         List<ForecastEmission> forecast =
-                generateForecast(records, emissionValues);
+                generateForecast(records, emissions);
 
         List<Anomaly> anomalies =
                 detectAnomalies(records);
 
         String message = records.size() < 2
                 ? "Add at least two monthly records to generate a forecast."
-                : records.size() < 3
-                ? "Forecast generated. Add more monthly records for better analysis."
-                : "Forecast and consumption analysis generated from your records.";
+                : "Three-month forecast generated using linear regression.";
 
         return new PredictionResponse(
                 historical,
                 forecast,
                 anomalies,
                 "Linear Regression",
-                message
+                message,
+                evaluation.mae(),
+                evaluation.rmse(),
+                evaluation.trainingRecords(),
+                evaluation.testingRecords(),
+                evaluation.message()
         );
     }
 
@@ -129,20 +139,116 @@ public class PredictionService {
 
         List<ForecastEmission> forecast = new ArrayList<>();
 
-        int n = emissions.size();
-
-        if (n < 2) {
+        if (records.size() < 2) {
             return forecast;
         }
+
+        YearMonth firstMonth = parseMonth(records.get(0).month());
+
+        YearMonth lastMonth = parseMonth(
+                records.get(records.size() - 1).month()
+        );
+
+        RegressionModel model = trainModel(
+                records, emissions, records.size(), firstMonth
+        );
+
+        for (int i = 1; i <= 3; i++) {
+
+            YearMonth futureMonth = lastMonth.plusMonths(i);
+
+            double x = ChronoUnit.MONTHS.between(
+                    firstMonth, futureMonth
+            );
+
+            double predicted = Math.max(0, model.predict(x));
+
+            forecast.add(new ForecastEmission(
+                    futureMonth.toString(),
+                    BigDecimal.valueOf(predicted)
+                            .setScale(3, RoundingMode.HALF_UP)
+            ));
+        }
+
+        return forecast;
+    }
+
+    private Evaluation evaluateModel(
+            List<PredictionRequest.MonthlyResource> records,
+            List<BigDecimal> emissions) {
+
+        int n = records.size();
+
+        if (n < 4) {
+            return new Evaluation(
+                    null,
+                    null,
+                    0,
+                    0,
+                    "At least 4 monthly records are required for holdout evaluation."
+            );
+        }
+
+        int testingCount = Math.max(1, n / 5);
+        int trainingCount = n - testingCount;
+
+        YearMonth firstMonth = parseMonth(records.get(0).month());
+
+        RegressionModel model = trainModel(
+                records, emissions, trainingCount, firstMonth
+        );
+
+        double absoluteErrorTotal = 0;
+        double squaredErrorTotal = 0;
+
+        for (int i = trainingCount; i < n; i++) {
+
+            YearMonth month = parseMonth(records.get(i).month());
+
+            double x = ChronoUnit.MONTHS.between(
+                    firstMonth, month
+            );
+
+            double predicted = model.predict(x);
+            double actual = emissions.get(i).doubleValue();
+
+            double error = actual - predicted;
+
+            absoluteErrorTotal += Math.abs(error);
+            squaredErrorTotal += error * error;
+        }
+
+        double mae = absoluteErrorTotal / testingCount;
+        double rmse = Math.sqrt(squaredErrorTotal / testingCount);
+
+        return new Evaluation(
+                BigDecimal.valueOf(mae).setScale(3, RoundingMode.HALF_UP),
+                BigDecimal.valueOf(rmse).setScale(3, RoundingMode.HALF_UP),
+                trainingCount,
+                testingCount,
+                "Chronological holdout evaluation: earlier records used for training and later records used for testing."
+        );
+    }
+
+    private RegressionModel trainModel(
+            List<PredictionRequest.MonthlyResource> records,
+            List<BigDecimal> emissions,
+            int trainingCount,
+            YearMonth firstMonth) {
 
         double sumX = 0;
         double sumY = 0;
         double sumXY = 0;
         double sumXX = 0;
 
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < trainingCount; i++) {
 
-            double x = i;
+            YearMonth month = parseMonth(records.get(i).month());
+
+            double x = ChronoUnit.MONTHS.between(
+                    firstMonth, month
+            );
+
             double y = emissions.get(i).doubleValue();
 
             sumX += x;
@@ -151,32 +257,16 @@ public class PredictionService {
             sumXX += x * x;
         }
 
-        double denominator = n * sumXX - sumX * sumX;
+        double denominator =
+                trainingCount * sumXX - sumX * sumX;
 
         double slope = denominator == 0
                 ? 0
-                : (n * sumXY - sumX * sumY) / denominator;
+                : (trainingCount * sumXY - sumX * sumY) / denominator;
 
-        double intercept = (sumY - slope * sumX) / n;
+        double intercept = (sumY - slope * sumX) / trainingCount;
 
-        YearMonth lastMonth =
-                parseMonth(records.get(n - 1).month());
-
-        for (int i = 1; i <= 3; i++) {
-
-            double predicted = intercept + slope * (n - 1 + i);
-            predicted = Math.max(0, predicted);
-
-            BigDecimal value = BigDecimal.valueOf(predicted)
-                    .setScale(3, RoundingMode.HALF_UP);
-
-            forecast.add(new ForecastEmission(
-                    lastMonth.plusMonths(i).toString(),
-                    value
-            ));
-        }
-
-        return forecast;
+        return new RegressionModel(slope, intercept);
     }
 
     private List<Anomaly> detectAnomalies(
@@ -188,14 +278,26 @@ public class PredictionService {
             return anomalies;
         }
 
-        checkResource(records, "Electricity",
-                PredictionRequest.MonthlyResource::electricity, anomalies);
+        checkResource(
+                records,
+                "Electricity",
+                PredictionRequest.MonthlyResource::electricity,
+                anomalies
+        );
 
-        checkResource(records, "Water",
-                PredictionRequest.MonthlyResource::water, anomalies);
+        checkResource(
+                records,
+                "Water",
+                PredictionRequest.MonthlyResource::water,
+                anomalies
+        );
 
-        checkResource(records, "Fuel",
-                PredictionRequest.MonthlyResource::fuel, anomalies);
+        checkResource(
+                records,
+                "Fuel",
+                PredictionRequest.MonthlyResource::fuel,
+                anomalies
+        );
 
         return anomalies;
     }
@@ -203,43 +305,47 @@ public class PredictionService {
     private void checkResource(
             List<PredictionRequest.MonthlyResource> records,
             String resource,
-            java.util.function.Function<
-                    PredictionRequest.MonthlyResource, BigDecimal> extractor,
+            Function<PredictionRequest.MonthlyResource, BigDecimal> extractor,
             List<Anomaly> anomalies) {
 
-        BigDecimal total = BigDecimal.ZERO;
+        for (int i = 0; i < records.size(); i++) {
 
-        for (var record : records) {
-            total = total.add(extractor.apply(record));
-        }
+            BigDecimal total = BigDecimal.ZERO;
+            int comparisonCount = 0;
 
-        BigDecimal average = total.divide(
-                BigDecimal.valueOf(records.size()),
-                3,
-                RoundingMode.HALF_UP
-        );
+            for (int j = 0; j < records.size(); j++) {
 
-        if (average.compareTo(BigDecimal.ZERO) == 0) {
-            return;
-        }
+                if (i != j) {
+                    total = total.add(extractor.apply(records.get(j)));
+                    comparisonCount++;
+                }
+            }
 
-        BigDecimal threshold = average.multiply(
-                new BigDecimal("1.5")
-        );
+            BigDecimal average = total.divide(
+                    BigDecimal.valueOf(comparisonCount),
+                    3,
+                    RoundingMode.HALF_UP
+            );
 
-        for (var record : records) {
+            if (average.compareTo(BigDecimal.ZERO) == 0) {
+                continue;
+            }
 
-            BigDecimal actual = extractor.apply(record);
+            BigDecimal actual = extractor.apply(records.get(i));
+
+            BigDecimal threshold = average.multiply(
+                    new BigDecimal("1.5")
+            );
 
             if (actual.compareTo(threshold) > 0) {
 
                 anomalies.add(new Anomaly(
-                        record.month(),
+                        records.get(i).month(),
                         resource,
                         actual.setScale(3, RoundingMode.HALF_UP),
                         average,
                         "High",
-                        resource + " consumption is more than 50% above the historical average."
+                        resource + " consumption is more than 50% above the average of the other records."
                 ));
             }
         }
@@ -259,4 +365,19 @@ public class PredictionService {
             );
         }
     }
+
+    private record RegressionModel(double slope, double intercept) {
+
+        double predict(double x) {
+            return intercept + slope * x;
+        }
+    }
+
+    private record Evaluation(
+            BigDecimal mae,
+            BigDecimal rmse,
+            int trainingRecords,
+            int testingRecords,
+            String message
+    ) {}
 }
